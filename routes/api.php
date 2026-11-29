@@ -217,6 +217,8 @@ Route::middleware(['auth:sanctum', 'subscription.active'])->group(function () {
         Route::get('/reports/imei-stock', [StockReportController::class, 'imeiUnits']);
         Route::get('/reports/stock-movements', [StockReportController::class, 'movements']);
         Route::get('/reports/sales/summary', [SalesReportController::class, 'summary']);
+        Route::get('/reports/sales/summary/export/excel', [SalesReportController::class, 'exportSummaryExcel']);
+        Route::get('/reports/sales/summary/export/pdf', [SalesReportController::class, 'exportSummaryPdf']);
         Route::get('/reports/sales/details', [SalesReportController::class, 'details']);
         Route::get('/reports/sales/details/export', [SalesReportController::class, 'export']);
         Route::get('/reports/dues', [DueReportController::class, 'index']);
@@ -227,6 +229,9 @@ Route::middleware(['auth:sanctum', 'subscription.active'])->group(function () {
     // Purchase totals reveal wholesale cost — same restriction as cost/profit.
     Route::middleware('permission:reports.view-cost|purchases.manage')->group(function () {
         Route::get('/reports/purchases/summary', [PurchaseReportController::class, 'summary']);
+        Route::get('/reports/purchases/by-distributor', [PurchaseReportController::class, 'distributorWise']);
+        Route::get('/reports/purchases/by-distributor/export/excel', [PurchaseReportController::class, 'exportDistributorWiseExcel']);
+        Route::get('/reports/purchases/by-distributor/export/pdf', [PurchaseReportController::class, 'exportDistributorWisePdf']);
         Route::get('/reports/purchases/price-history', [PurchaseReportController::class, 'priceHistory']);
     });
 

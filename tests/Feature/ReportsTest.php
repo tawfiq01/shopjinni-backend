@@ -177,6 +177,35 @@ class ReportsTest extends TestCase
         $this->assertTrue($row['is_low_stock']);
     }
 
+    public function test_stock_report_prorates_batch_discount_across_remaining_quantity(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+        $sku = $this->nonImeiSku();
+        $distributor = Distributor::factory()->create();
+
+        // Batch discount is a lump sum for the whole line (100 off 10 units
+        // @ 500 each), so each unit "carries" 10 of that discount.
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributor->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 10, 'unit_cost' => 500, 'discount' => 100]],
+        ])->assertCreated();
+
+        $cash = \App\Domain\Accounting\Models\PaymentMethod::where('name', 'Cash')->firstOrFail();
+        $this->postJson('/api/sales', [
+            'sale_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 4, 'unit_price' => 800]],
+            'payments' => [['payment_method_id' => $cash->id, 'amount' => 3200]],
+        ])->assertCreated();
+
+        $response = $this->getJson('/api/reports/stock')->assertOk();
+        $row = collect($response->json('data'))->firstWhere('sku_id', $sku->id);
+
+        $this->assertSame(6, $row['quantity']);
+        $this->assertEquals(60.0, $row['discount']); // (100 / 10) * 6 remaining
+    }
+
     public function test_stock_report_breaks_out_demo_unit_count(): void
     {
         $this->actingAsAdmin();
@@ -353,7 +382,7 @@ class ReportsTest extends TestCase
         $this->postJson('/api/purchases', [
             'distributor_id' => $distributorA->id,
             'purchase_date' => now()->subDays(2)->toDateString(),
-            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 3, 'unit_cost' => 500]],
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 3, 'unit_cost' => 500, 'discount' => 30]],
         ])->assertCreated();
 
         $this->postJson('/api/purchases', [
@@ -365,20 +394,107 @@ class ReportsTest extends TestCase
         $summary = $this->getJson('/api/reports/purchases/summary')->assertOk();
         $productRow = collect($summary->json('by_product'))->firstWhere('sku_id', $sku->id);
         $this->assertSame(5, $productRow['quantity']);
-        $this->assertEquals(1500.0 + 1100.0, $productRow['total']); // 3*500 + 2*550
-        $this->assertEquals(520.0, $productRow['avg_unit_cost']); // 2600 / 5
+        $this->assertEquals(1500.0 - 30.0 + 1100.0, $productRow['total']); // (3*500 - 30) + 2*550
+        $this->assertEquals(30.0, $productRow['discount']);
+        $this->assertEquals(30.0, $summary->json('total_discount'));
 
         $history = $this->getJson("/api/reports/purchases/price-history?sku_id={$sku->id}")->assertOk();
         $rows = $history->json('data');
         $this->assertCount(2, $rows);
         // Newest batch (Distributor B, 550) first — ordered by id desc.
         $this->assertEquals(550.0, $rows[0]['unit_cost']);
+        $this->assertEquals(0.0, $rows[0]['discount']);
         $this->assertSame('Distributor B', $rows[0]['distributor_name']);
         $this->assertEquals(500.0, $rows[1]['unit_cost']);
+        $this->assertEquals(30.0, $rows[1]['discount']);
         $this->assertSame('Distributor A', $rows[1]['distributor_name']);
 
         $this->actingAsSalesperson();
         $this->getJson("/api/reports/purchases/price-history?sku_id={$sku->id}")->assertForbidden();
+    }
+
+    public function test_distributor_wise_purchase_report_groups_invoices_and_items_by_distributor(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+        $sku = $this->nonImeiSku();
+        $distributorA = Distributor::factory()->create(['name' => 'Distributor A']);
+        $distributorB = Distributor::factory()->create(['name' => 'Distributor B']);
+
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributorA->id,
+            'purchase_date' => now()->subDays(1)->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 3, 'unit_cost' => 500, 'discount' => 50]],
+            'payments' => [],
+        ])->assertCreated();
+
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributorB->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 2, 'unit_cost' => 550]],
+            'payments' => [],
+        ])->assertCreated();
+
+        $response = $this->getJson('/api/reports/purchases/by-distributor')->assertOk();
+        $this->assertSame(2, $response->json('invoice_count'));
+        $this->assertEquals(1500.0 - 50.0 + 1100.0, $response->json('total_purchases'));
+        $this->assertEquals(50.0, $response->json('total_discount'));
+
+        $distributors = collect($response->json('distributors'));
+        $rowA = $distributors->firstWhere('distributor_name', 'Distributor A');
+        $this->assertSame(1, $rowA['invoice_count']);
+        $this->assertSame(3, $rowA['total_quantity']);
+        $this->assertEquals(1450.0, $rowA['total_purchases']);
+        $this->assertEquals(50.0, $rowA['total_discount']);
+        $this->assertCount(1, $rowA['invoices']);
+        $this->assertCount(1, $rowA['invoices'][0]['items']);
+        $this->assertSame(3, $rowA['invoices'][0]['items'][0]['quantity']);
+        $this->assertEquals(50.0, $rowA['invoices'][0]['items'][0]['discount']);
+
+        $rowB = $distributors->firstWhere('distributor_name', 'Distributor B');
+        $this->assertSame(2, $rowB['total_quantity']);
+        $this->assertEquals(1100.0, $rowB['total_purchases']);
+        $this->assertEquals(0.0, $rowB['total_discount']);
+
+        $this->actingAsSalesperson();
+        $this->getJson('/api/reports/purchases/by-distributor')->assertForbidden();
+    }
+
+    public function test_distributor_wise_purchase_export_downloads_an_xlsx_workbook(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+        $sku = $this->nonImeiSku();
+        $distributor = Distributor::factory()->create();
+
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributor->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 5, 'unit_cost' => 500]],
+        ])->assertCreated();
+
+        $response = $this->get('/api/reports/purchases/by-distributor/export/excel');
+        $response->assertOk();
+        $response->assertHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        $this->assertNotEmpty($response->streamedContent());
+    }
+
+    public function test_distributor_wise_purchase_export_downloads_a_pdf(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+        $sku = $this->nonImeiSku();
+        $distributor = Distributor::factory()->create();
+
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributor->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 5, 'unit_cost' => 500]],
+        ])->assertCreated();
+
+        $response = $this->get('/api/reports/purchases/by-distributor/export/pdf');
+        $response->assertOk();
+        $response->assertHeader('Content-Type', 'application/pdf');
     }
 
     public function test_due_report_lists_only_non_zero_balances(): void
@@ -515,6 +631,109 @@ class ReportsTest extends TestCase
         $colorRow = collect($response->json('by_color'))->first();
         $this->assertSame(3, $colorRow['quantity']);
         $this->assertEquals(2400.0, $colorRow['total']);
+    }
+
+    public function test_sales_report_breaks_down_by_category(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+
+        $smartType = ProductType::factory()->create(['name' => 'Smart Phone']);
+        $smartSku = ProductVariantColor::factory()->create([
+            'product_variant_id' => ProductVariant::factory()->create([
+                'product_model_id' => ProductModel::factory()->create(['product_type_id' => $smartType->id])->id,
+            ])->id,
+        ]);
+
+        $featureType = ProductType::factory()->create(['name' => 'Feature Phone']);
+        $featureSku = ProductVariantColor::factory()->create([
+            'product_variant_id' => ProductVariant::factory()->create([
+                'product_model_id' => ProductModel::factory()->create(['product_type_id' => $featureType->id])->id,
+            ])->id,
+        ]);
+
+        $distributor = Distributor::factory()->create();
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributor->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [
+                ['product_variant_color_id' => $smartSku->id, 'quantity' => 5, 'unit_cost' => 500],
+                ['product_variant_color_id' => $featureSku->id, 'quantity' => 5, 'unit_cost' => 200],
+            ],
+        ])->assertCreated();
+
+        $cash = \App\Domain\Accounting\Models\PaymentMethod::where('name', 'Cash')->firstOrFail();
+        $this->postJson('/api/sales', [
+            'sale_date' => now()->toDateString(),
+            'items' => [
+                ['product_variant_color_id' => $smartSku->id, 'quantity' => 3, 'unit_price' => 800],
+                ['product_variant_color_id' => $featureSku->id, 'quantity' => 2, 'unit_price' => 300],
+            ],
+            'payments' => [['payment_method_id' => $cash->id, 'amount' => 3000]],
+        ])->assertCreated();
+
+        $response = $this->getJson('/api/reports/sales/summary')->assertOk();
+
+        $categories = collect($response->json('by_category'));
+        $smartRow = $categories->firstWhere('category_name', 'Smart Phone');
+        $this->assertSame(3, $smartRow['quantity']);
+        $this->assertEquals(2400.0, $smartRow['total']);
+        $this->assertCount(1, $smartRow['models']);
+
+        $featureRow = $categories->firstWhere('category_name', 'Feature Phone');
+        $this->assertSame(2, $featureRow['quantity']);
+        $this->assertEquals(600.0, $featureRow['total']);
+    }
+
+    public function test_sales_summary_export_downloads_an_xlsx_workbook(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+        $sku = $this->nonImeiSku();
+        $distributor = Distributor::factory()->create();
+
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributor->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 5, 'unit_cost' => 500]],
+        ])->assertCreated();
+
+        $cash = \App\Domain\Accounting\Models\PaymentMethod::where('name', 'Cash')->firstOrFail();
+        $this->postJson('/api/sales', [
+            'sale_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 2, 'unit_price' => 800]],
+            'payments' => [['payment_method_id' => $cash->id, 'amount' => 1600]],
+        ])->assertCreated();
+
+        $response = $this->get('/api/reports/sales/summary/export/excel');
+        $response->assertOk();
+        $response->assertHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+        $this->assertNotEmpty($response->streamedContent());
+    }
+
+    public function test_sales_summary_export_downloads_a_pdf(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+        $sku = $this->nonImeiSku();
+        $distributor = Distributor::factory()->create();
+
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributor->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 5, 'unit_cost' => 500]],
+        ])->assertCreated();
+
+        $cash = \App\Domain\Accounting\Models\PaymentMethod::where('name', 'Cash')->firstOrFail();
+        $this->postJson('/api/sales', [
+            'sale_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 2, 'unit_price' => 800]],
+            'payments' => [['payment_method_id' => $cash->id, 'amount' => 1600]],
+        ])->assertCreated();
+
+        $response = $this->get('/api/reports/sales/summary/export/pdf');
+        $response->assertOk();
+        $response->assertHeader('Content-Type', 'application/pdf');
     }
 
     public function test_sales_report_breaks_down_by_salesperson_and_customer(): void

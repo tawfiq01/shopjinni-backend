@@ -4,6 +4,7 @@ namespace App\Domain\Reports\Http\Controllers;
 
 use App\Domain\Sales\Models\SalesInvoice;
 use App\Http\Controllers\Controller;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
@@ -13,6 +14,15 @@ class SalesReportController extends Controller
 {
     public function summary(Request $request)
     {
+        return response()->json($this->buildSummaryData($request));
+    }
+
+    /**
+     * Shared by summary() and the summary export endpoints so the
+     * downloaded files always match what the summary screen shows.
+     */
+    private function buildSummaryData(Request $request): array
+    {
         $from = ($request->date('from') ?? now()->subDays(29))->startOfDay();
         $to = ($request->date('to') ?? now())->endOfDay();
         $canViewCost = $request->user()->can('reports.view-cost');
@@ -21,7 +31,7 @@ class SalesReportController extends Controller
         // compares correctly regardless of whether the DB stores DATE
         // columns with or without a time component (SQLite adds one).
         $invoices = SalesInvoice::whereBetween('sale_date', [$from, $to])
-            ->with(['items.sku.variant.model.brand', 'items.sku.color', 'salesperson', 'customer'])
+            ->with(['items.sku.variant.model.brand', 'items.sku.variant.model.productType', 'items.sku.color', 'salesperson', 'customer'])
             ->get();
 
         $byDay = $invoices->groupBy(fn ($invoice) => $invoice->sale_date->toDateString())
@@ -43,6 +53,35 @@ class SalesReportController extends Controller
                     'model_name' => "{$model->brand->name} {$model->name}",
                     'quantity' => $items->sum('quantity'),
                     'total' => round((float) $items->sum('line_total'), 2),
+                ];
+            })
+            ->sortByDesc('total')
+            ->values();
+
+        $byCategory = $allItems->groupBy(fn ($item) => $item->sku->variant->model->product_type_id)
+            ->map(function ($items) {
+                $category = $items->first()->sku->variant->model->productType;
+
+                $models = $items->groupBy(fn ($item) => $item->sku->variant->model->id)
+                    ->map(function ($modelItems) {
+                        $model = $modelItems->first()->sku->variant->model;
+
+                        return [
+                            'model_id' => $model->id,
+                            'model_name' => "{$model->brand->name} {$model->name}",
+                            'quantity' => $modelItems->sum('quantity'),
+                            'total' => round((float) $modelItems->sum('line_total'), 2),
+                        ];
+                    })
+                    ->sortByDesc('total')
+                    ->values();
+
+                return [
+                    'category_id' => $category->id,
+                    'category_name' => $category->name,
+                    'quantity' => $items->sum('quantity'),
+                    'total' => round((float) $items->sum('line_total'), 2),
+                    'models' => $models,
                 ];
             })
             ->sortByDesc('total')
@@ -77,7 +116,7 @@ class SalesReportController extends Controller
             ->sortByDesc('total')
             ->values();
 
-        return response()->json([
+        return [
             'from' => $from->toDateString(),
             'to' => $to->toDateString(),
             'invoice_count' => $invoices->count(),
@@ -87,10 +126,105 @@ class SalesReportController extends Controller
             ...($canViewCost ? ['total_profit' => round((float) $invoices->sum('profit'), 2)] : []),
             'by_day' => $byDay,
             'by_model' => $byModel,
+            'by_category' => $byCategory,
             'by_color' => $byColor,
             'by_salesperson' => $bySalesperson,
             'by_customer' => $byCustomer,
+        ];
+    }
+
+    /**
+     * Summary data (same shape as summary()) as a downloadable .xlsx workbook,
+     * one sheet per section.
+     */
+    public function exportSummaryExcel(Request $request)
+    {
+        $data = $this->buildSummaryData($request);
+
+        $spreadsheet = new Spreadsheet();
+        $spreadsheet->removeSheetByIndex(0);
+
+        $overview = $spreadsheet->createSheet();
+        $overview->setTitle('Overview');
+        $overviewRows = [
+            ['Period', "{$data['from']} to {$data['to']}"],
+            ['Invoices', $data['invoice_count']],
+            ['Total Sales', $data['total_sales']],
+            ['Total Discount', $data['total_discount']],
+            ['Total Due', $data['total_due']],
+        ];
+        if (isset($data['total_profit'])) {
+            $overviewRows[] = ['Total Profit', $data['total_profit']];
+        }
+        $overview->fromArray($overviewRows, null, 'A1');
+        $overview->getColumnDimension('A')->setAutoSize(true);
+        $overview->getColumnDimension('B')->setAutoSize(true);
+
+        $this->addSheet($spreadsheet, 'By Category', ['Category', 'Model', 'Quantity', 'Total'], (function () use ($data) {
+            foreach ($data['by_category'] as $category) {
+                yield [$category['category_name'], '', $category['quantity'], $category['total']];
+                foreach ($category['models'] as $model) {
+                    yield ['', $model['model_name'], $model['quantity'], $model['total']];
+                }
+            }
+        })());
+
+        $this->addSheet($spreadsheet, 'By Model', ['Model', 'Quantity', 'Total'], collect($data['by_model'])
+            ->map(fn ($row) => [$row['model_name'], $row['quantity'], $row['total']]));
+
+        $this->addSheet($spreadsheet, 'By Color', ['Color', 'Quantity', 'Total'], collect($data['by_color'])
+            ->map(fn ($row) => [$row['color_name'], $row['quantity'], $row['total']]));
+
+        $this->addSheet($spreadsheet, 'By Day', ['Date', 'Invoices', 'Total'], collect($data['by_day'])
+            ->map(fn ($row) => [$row['date'], $row['count'], $row['total']]));
+
+        $this->addSheet($spreadsheet, 'By Salesperson', ['Salesperson', 'Invoices', 'Total'], collect($data['by_salesperson'])
+            ->map(fn ($row) => [$row['name'], $row['count'], $row['total']]));
+
+        $this->addSheet($spreadsheet, 'By Customer', ['Customer', 'Invoices', 'Total'], collect($data['by_customer'])
+            ->map(fn ($row) => [$row['name'], $row['count'], $row['total']]));
+
+        $spreadsheet->setActiveSheetIndex(0);
+
+        $filename = sprintf('sales-summary_%s_to_%s.xlsx', $data['from'], $data['to']);
+
+        return response()->streamDownload(function () use ($spreadsheet) {
+            (new Xlsx($spreadsheet))->save('php://output');
+        }, $filename, [
+            'Content-Type' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         ]);
+    }
+
+    /**
+     * Summary data (same shape as summary()) as a downloadable PDF.
+     */
+    public function exportSummaryPdf(Request $request)
+    {
+        $data = $this->buildSummaryData($request);
+
+        $pdf = Pdf::loadView('reports.sales-summary-pdf', ['data' => $data]);
+
+        $filename = sprintf('sales-summary_%s_to_%s.pdf', $data['from'], $data['to']);
+
+        return $pdf->download($filename);
+    }
+
+    private function addSheet(Spreadsheet $spreadsheet, string $title, array $headers, iterable $rows): void
+    {
+        $sheet = $spreadsheet->createSheet();
+        $sheet->setTitle($title);
+        $sheet->fromArray($headers, null, 'A1');
+        $sheet->getStyle('A1:'.$sheet->getHighestColumn().'1')->getFont()->setBold(true);
+
+        $rowNumber = 2;
+        foreach ($rows as $row) {
+            $sheet->fromArray($row, null, 'A'.$rowNumber);
+            $rowNumber++;
+        }
+
+        foreach (range('A', $sheet->getHighestColumn()) as $column) {
+            $sheet->getColumnDimension($column)->setAutoSize(true);
+        }
     }
 
     /**

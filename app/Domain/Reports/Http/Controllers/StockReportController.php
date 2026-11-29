@@ -85,13 +85,35 @@ class StockReportController extends Controller
             ->groupBy('product_variant_color_id')
             ->map(fn ($units) => $units->avg(fn ($u) => (float) $u->purchaseItem->unit_cost));
 
+        // Discount is a lump sum per purchase batch (see PurchaseItem), not
+        // folded into unit_cost — prorate it across the batch's units so the
+        // portion still sitting in remaining/in-stock quantity can be shown.
+        $discountBySku = PurchaseItem::whereIn('product_variant_color_id', $skus->pluck('id'))
+            ->where('remaining_quantity', '>', 0)
+            ->get(['product_variant_color_id', 'remaining_quantity', 'quantity', 'discount'])
+            ->groupBy('product_variant_color_id')
+            ->map(fn ($batches) => $batches->sum(
+                fn ($b) => $b->quantity > 0 ? ($b->discount / $b->quantity) * $b->remaining_quantity : 0.0
+            ));
+
+        $discountByImeiSku = ImeiUnit::where('branch_id', $branchId)
+            ->where('status', 'in_stock')
+            ->whereIn('product_variant_color_id', $skus->pluck('id'))
+            ->with('purchaseItem')
+            ->get()
+            ->groupBy('product_variant_color_id')
+            ->map(fn ($units) => $units->sum(
+                fn ($u) => $u->purchaseItem->quantity > 0 ? $u->purchaseItem->discount / $u->purchaseItem->quantity : 0.0
+            ));
+
         $canViewCost = $request->user()->can('reports.view-cost');
 
-        $rows = $skus->map(function (ProductVariantColor $sku) use ($stockBySku, $imeiCounts, $demoCounts, $stockDemoCounts, $avgCostBySku, $avgImeiCostBySku, $canViewCost) {
+        $rows = $skus->map(function (ProductVariantColor $sku) use ($stockBySku, $imeiCounts, $demoCounts, $stockDemoCounts, $avgCostBySku, $avgImeiCostBySku, $discountBySku, $discountByImeiSku, $canViewCost) {
             $model = $sku->variant->model;
             $imeiTracked = $sku->resolvedImeiTrackingEnabled();
             $quantity = $imeiTracked ? ($imeiCounts[$sku->id] ?? 0) : ($stockBySku[$sku->id] ?? 0);
             $unitCost = $imeiTracked ? ($avgImeiCostBySku[$sku->id] ?? 0.0) : ($avgCostBySku[$sku->id] ?? 0.0);
+            $discount = $imeiTracked ? ($discountByImeiSku[$sku->id] ?? 0.0) : ($discountBySku[$sku->id] ?? 0.0);
 
             return [
                 'sku_id' => $sku->id,
@@ -115,6 +137,7 @@ class StockReportController extends Controller
                 'is_low_stock' => $sku->reorder_level > 0 && $quantity <= $sku->reorder_level,
                 ...($canViewCost ? [
                     'unit_cost' => round($unitCost, 2),
+                    'discount' => round($discount, 2),
                     'value' => round($unitCost * $quantity, 2),
                 ] : []),
             ];
@@ -123,7 +146,10 @@ class StockReportController extends Controller
 
         return response()->json([
             'data' => $rows,
-            ...($canViewCost ? ['total_value' => round((float) $rows->sum('value'), 2)] : []),
+            ...($canViewCost ? [
+                'total_value' => round((float) $rows->sum('value'), 2),
+                'total_discount' => round((float) $rows->sum('discount'), 2),
+            ] : []),
         ]);
     }
 
