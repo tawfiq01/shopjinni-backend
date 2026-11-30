@@ -258,7 +258,7 @@ class SalesReportController extends Controller
 
         $rows = $this->detailRows($from, $to, $canViewCost);
 
-        $headers = ['Invoice #', 'Date', 'Customer', 'Salesperson', 'Branch', 'Product', 'SKU', 'IMEI', 'Demo', 'Qty', 'Unit Price', 'Discount', 'Line Total'];
+        $headers = ['Invoice #', 'Date', 'Customer', 'Salesperson', 'Branch', 'Category', 'Product', 'SKU', 'IMEI', 'Demo', 'Qty', 'Unit Price', 'Discount', 'Line Total'];
         if ($canViewCost) {
             $headers[] = 'Unit Cost';
             $headers[] = 'Profit';
@@ -278,6 +278,7 @@ class SalesReportController extends Controller
                 $row['customer'] ?? '-',
                 $row['salesperson'] ?? '-',
                 $row['branch'] ?? '-',
+                $row['category_name'] ?? '-',
                 $row['display_name'],
                 $row['sku'],
                 $row['imei'] ?? '-',
@@ -309,6 +310,31 @@ class SalesReportController extends Controller
     }
 
     /**
+     * Same rows as details(), rendered as a downloadable PDF.
+     */
+    public function exportPdf(Request $request)
+    {
+        $canViewCost = $request->user()->can('reports.view-cost');
+        [$from, $to] = $this->dateRange($request);
+
+        $rows = $this->detailRows($from, $to, $canViewCost);
+
+        $pdf = Pdf::loadView('reports.sales-details-pdf', [
+            'from' => $from->toDateString(),
+            'to' => $to->toDateString(),
+            'rows' => $rows,
+            'canViewCost' => $canViewCost,
+            'totalQuantity' => $rows->sum('quantity'),
+            'totalSales' => round((float) $rows->sum('line_total'), 2),
+            'totalProfit' => $canViewCost ? round((float) $rows->sum('profit'), 2) : null,
+        ]);
+
+        $filename = sprintf('sales-details_%s_to_%s.pdf', $from->toDateString(), $to->toDateString());
+
+        return $pdf->download($filename);
+    }
+
+    /**
      * @return array{0: \Illuminate\Support\Carbon, 1: \Illuminate\Support\Carbon}
      */
     private function dateRange(Request $request): array
@@ -327,6 +353,7 @@ class SalesReportController extends Controller
         $invoices = SalesInvoice::whereBetween('sale_date', [$from, $to])
             ->with([
                 'items.sku.variant.model.brand',
+                'items.sku.variant.model.productType',
                 'items.sku.color',
                 'items.imeiUnit',
                 'salesperson',
@@ -346,6 +373,8 @@ class SalesReportController extends Controller
                     'customer' => $invoice->customer?->name,
                     'salesperson' => $invoice->salesperson?->name,
                     'branch' => $invoice->branch?->name,
+                    'category_id' => $model->product_type_id,
+                    'category_name' => $model->productType?->name,
                     'sku' => $item->sku->sku,
                     'display_name' => sprintf(
                         '%s %s %s (%s)',

@@ -221,6 +221,7 @@ Route::middleware(['auth:sanctum', 'subscription.active'])->group(function () {
         Route::get('/reports/sales/summary/export/pdf', [SalesReportController::class, 'exportSummaryPdf']);
         Route::get('/reports/sales/details', [SalesReportController::class, 'details']);
         Route::get('/reports/sales/details/export', [SalesReportController::class, 'export']);
+        Route::get('/reports/sales/details/export/pdf', [SalesReportController::class, 'exportPdf']);
         Route::get('/reports/dues', [DueReportController::class, 'index']);
         Route::get('/reports/cash-position', [CashPositionController::class, 'index']);
         Route::get('/reports/imei-history', [ImeiHistoryController::class, 'show']);

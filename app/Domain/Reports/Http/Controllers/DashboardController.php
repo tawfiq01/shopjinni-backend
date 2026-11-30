@@ -9,6 +9,7 @@ use App\Domain\Customers\Models\Customer;
 use App\Domain\Inventory\Models\ImeiUnit;
 use App\Domain\Inventory\Models\InventoryStock;
 use App\Domain\Purchasing\Models\Distributor;
+use App\Domain\Purchasing\Models\PurchaseInvoice;
 use App\Domain\Sales\Models\SalesInvoice;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
@@ -18,10 +19,14 @@ class DashboardController extends Controller
     public function summary(Request $request)
     {
         $canViewCost = $request->user()->can('reports.view-cost');
+        $canViewPurchaseCost = $canViewCost || $request->user()->can('purchases.manage');
         $now = now();
 
         $todayInvoices = SalesInvoice::whereBetween('sale_date', [$now->copy()->startOfDay(), $now->copy()->endOfDay()])->get();
         $monthInvoices = SalesInvoice::whereBetween('sale_date', [$now->copy()->startOfMonth(), $now->copy()->endOfMonth()])->get();
+
+        $todayPurchases = PurchaseInvoice::whereBetween('purchase_date', [$now->copy()->startOfDay(), $now->copy()->endOfDay()])->get();
+        $monthPurchases = PurchaseInvoice::whereBetween('purchase_date', [$now->copy()->startOfMonth(), $now->copy()->endOfMonth()])->get();
 
         $branchId = $request->integer('branch_id') ?: ($request->user()->branch_id ?? Branch::where('is_main', true)->value('id'));
 
@@ -57,11 +62,19 @@ class DashboardController extends Controller
                 'sales_total' => round((float) $todayInvoices->sum('total'), 2),
                 'sales_count' => $todayInvoices->count(),
                 ...($canViewCost ? ['profit' => round((float) $todayInvoices->sum('profit'), 2)] : []),
+                ...($canViewPurchaseCost ? [
+                    'purchase_total' => round((float) $todayPurchases->sum('total'), 2),
+                    'purchase_count' => $todayPurchases->count(),
+                ] : []),
             ],
             'this_month' => [
                 'sales_total' => round((float) $monthInvoices->sum('total'), 2),
                 'sales_count' => $monthInvoices->count(),
                 ...($canViewCost ? ['profit' => round((float) $monthInvoices->sum('profit'), 2)] : []),
+                ...($canViewPurchaseCost ? [
+                    'purchase_total' => round((float) $monthPurchases->sum('total'), 2),
+                    'purchase_count' => $monthPurchases->count(),
+                ] : []),
             ],
             'low_stock_count' => $lowStockCount,
             'total_customer_due' => round((float) $totalCustomerDue, 2),

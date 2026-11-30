@@ -351,6 +351,31 @@ class ReportsTest extends TestCase
         $this->assertNotEmpty($response->streamedContent());
     }
 
+    public function test_sales_details_export_downloads_a_pdf(): void
+    {
+        $this->actingAsAdmin();
+        $this->bootLedger();
+        $sku = $this->nonImeiSku();
+        $distributor = Distributor::factory()->create();
+
+        $this->postJson('/api/purchases', [
+            'distributor_id' => $distributor->id,
+            'purchase_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 5, 'unit_cost' => 500]],
+        ])->assertCreated();
+
+        $cash = \App\Domain\Accounting\Models\PaymentMethod::where('name', 'Cash')->firstOrFail();
+        $this->postJson('/api/sales', [
+            'sale_date' => now()->toDateString(),
+            'items' => [['product_variant_color_id' => $sku->id, 'quantity' => 2, 'unit_price' => 800]],
+            'payments' => [['payment_method_id' => $cash->id, 'amount' => 1600]],
+        ])->assertCreated();
+
+        $response = $this->get('/api/reports/sales/details/export/pdf');
+        $response->assertOk();
+        $response->assertHeader('Content-Type', 'application/pdf');
+    }
+
     public function test_purchase_report_requires_cost_visibility_permission(): void
     {
         $this->actingAsAdmin();
